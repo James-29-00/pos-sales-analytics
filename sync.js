@@ -78,7 +78,7 @@
     try {
       if (old === sid) { localStorage.setItem(OK, sid); return true; }
       var lid = (D.store && D.store.id) || "store-1";
-      var keys = ["pos-db-v1", QK, MK, "pos-sync-h", "pos-sync-stk", "pos-sync-srv", "pos-sync-ret", "pos-sync-pbase", "pos-sync-ppatch", "pos-sync-rm", "pos_store_photo_" + lid, "pos-owner-pins-" + lid];
+      var keys = ["pos-db-v1", QK, MK, "pos-sync-h", "pos-sync-stk", "pos-sync-srv", "pos-sync-ret", "pos-sync-pbase", "pos-sync-ppatch", "pos-sync-rm", "pos-sync-svc", "pos-sync-neg", "pos-sync-lbase", "ps-cat-hidden", "pos_store_photo_" + lid, "pos-owner-pins-" + lid];
       if (D.__syncSave) D.__syncSave();
       var keep = {}, next = lsGet("pos-store::" + sid);
       keys.forEach(function (k) { var v = localStorage.getItem(k); if (v !== null) keep[k] = v; });
@@ -313,6 +313,8 @@
     return out;
   }
   async function premerge(a) {
+    await premergeBalance(a);
+    await premergeLists(a);
     var tables = ["pos_products", "pos_sale_state"];
     for (var n = 0; n < tables.length; n++) {
       var t = tables[n], pk = PKC[t] || "id";
@@ -366,9 +368,270 @@
     lsPut(PB, base);
   }
 
+  /* ---------- Load, Cash In, Cash Out ---------- */
+  var SVK = "pos-sync-svc", SVSET = "svc-prices", WALLETS = ["load", "gcash"];
+  function svcGet() { var s = obj(window.__DB.x).svc; return s && Array.isArray(s.tx) ? s : null; }
+  function svcMake() {
+    var x = window.__DB.x || (window.__DB.x = {});
+    if (!svcGet()) {
+      var t = function () { return [{ up: 100, earn: 5 }, { up: 200, earn: 10 }, { up: 500, earn: 15 }]; };
+      x.svc = { load: 1000, gcash: 500, prices: { same: true, load: t(), cashIn: t(), cashOut: t() }, tx: [] };
+    }
+    return x.svc;
+  }
+  /* a device that never used this keeps quiet, so its starting numbers do not win */
+  function svcReal(s) {
+    var srv = obj(lsGet(SRV));
+    return !!(s.tx.length || (s.voided || []).length || s.load !== 1000 || s.gcash !== 500 || srv["svc:load|"] !== undefined);
+  }
+  function svcEffect(t) {
+    var a = Number(t.amount) || 0;
+    if (t.mode === "load") return { load: -a, gcash: t.method === "GCash" ? a : 0 };
+    return { load: 0, gcash: t.mode === "cashIn" ? -a : a };
+  }
+  function svcDiff(put, last) {
+    var s = meta.get().sv && svcGet();
+    if (!s) return false;
+    var seen = lsGet(SVK), voided = s.voided || [], ch = false;
+    function move(id, w, delta, extra) {
+      put(Object.assign({ k: "pos_stock_moves|" + id, t: "pos_stock_moves", row: { id: id, product_id: "svc:" + w, variant: "", delta: delta }, v: id, n: 0 }, extra));
+      ch = true;
+    }
+    if (!seen) {
+      if (!svcReal(s)) return false;
+      seen = { t: {}, v: {} };
+      s.tx.forEach(function (t) { seen.t[t.at] = 1; });
+      voided.forEach(function (t) { seen.t[t.at] = 1; seen.v[t.at] = 1; });
+      if (obj(lsGet(SRV))["svc:load|"] === undefined) WALLETS.forEach(function (w) {
+        last["svc:" + w + "|"] = r2(s[w]);
+        move("base:svc:" + w + "|", w, r2(s[w]));
+      });
+    }
+    /* fixed ids per transaction, so a void done on two devices counts once */
+    function count(t, sign, pre) {
+      var e = svcEffect(t);
+      WALLETS.forEach(function (w) {
+        var k = "svc:" + w + "|", d = r2(sign * e[w]);
+        if (!d || last[k] === undefined) return;
+        move(pre + t.at + ":" + w, w, d, { when: pre === "svc:" ? t.at : t.voidedAt });
+        last[k] = r2(last[k] + d);
+      });
+    }
+    s.tx.concat(voided).forEach(function (t) { if (!seen.t[t.at]) { seen.t[t.at] = 1; count(t, 1, "svc:"); ch = true; } });
+    voided.forEach(function (t) { if (!seen.v[t.at]) { seen.v[t.at] = 1; count(t, -1, "svcv:"); ch = true; } });
+    /* anything else that changed a balance (top up or correction) */
+    WALLETS.forEach(function (w) {
+      var k = "svc:" + w + "|", now = r2(s[w]);
+      if (last[k] === undefined) return;
+      var log = balLog().filter(function (v) { return v.wallet === w; });
+      var mine = log.filter(function (v) { return !seen.a || !seen.a[w + ":" + v.at]; }).sort(byAt).pop();
+      /* a correction counts even when the number ends up unchanged */
+      if (last[k] === now && !(mine && seen.a)) return;
+      var id = mine ? "adj:" + w + ":" + mine.at : "m:" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      move(id, w, r2(now - last[k]), mine ? { adj: { w: w, at: mine.at, to: mine.to } } : null);
+      if (mine) { seen.own = seen.own || {}; seen.own[w + ":" + mine.at] = 1; }
+      last[k] = now;
+    });
+    seen.a = seen.a || {};
+    balLog().forEach(function (v) { seen.a[v.wallet + ":" + v.at] = 1; });
+    lsPut(SVK, seen);
+    return ch;
+  }
+  function balLog() {
+    var D = window.__DB, a = pj(obj(D.x)["ps-svc-balance-log-" + ((D.store && D.store.id) || "")], []);
+    return Array.isArray(a) ? a : [];
+  }
+  /* A corrected balance already counts everything made before it, on either device.
+     So older transactions that sync late add nothing, and a correction lands on
+     "the counted amount plus whatever happened after it". Needs correct device clocks. */
+  async function premergeBalance(a) {
+    function mine(it) { return it.t === "pos_stock_moves" && String(it.row.product_id).indexOf("svc:") === 0 && String(it.row.id).indexOf("base:") !== 0; }
+    if (!queue.get().some(mine)) return;
+    async function get(path) {
+      var res = await api("GET", path);
+      if (!res.ok) throw new Error(await errText(res));
+      return res.json();
+    }
+    var at = "&store_id=eq." + encodeURIComponent(a.sid);
+    var bal = (await get("pos_log?select=*" + at + "&kind=eq.svcbal&order=created_at.desc&limit=500"))
+      .filter(function (r) { return r.kind === "svcbal" && r.data; }).map(function (r) { return r.data; });
+    var own = obj(obj(lsGet(SVK)).own), q = queue.get(), ms = function (v) { return Date.parse(v) || 0; };
+    q.forEach(function (it) {
+      if (!mine(it) || !it.when) return;
+      var w = it.row.product_id.slice(4);
+      if (bal.some(function (v) { return v.wallet === w && !own[w + ":" + v.at] && ms(v.at) > ms(it.when); })) it.row.delta = 0;
+    });
+    for (var n = 0; n < WALLETS.length; n++) {
+      var w = WALLETS[n];
+      var adj = q.filter(function (it) { return mine(it) && it.adj && it.adj.w === w; }).sort(function (x, y) { return ms(x.adj.at) - ms(y.adj.at); });
+      if (!adj.length) continue;
+      var last = adj.pop(), m = last.adj;
+      adj.forEach(function (it) { it.row.delta = 0; });
+      if (bal.some(function (v) { return v.wallet === w && v.at !== m.at && ms(v.at) > ms(m.at); })) { last.row.delta = 0; continue; }
+      var stock = (await get("pos_stock?select=*" + at + "&product_id=eq." + encodeURIComponent("svc:" + w)))
+        .filter(function (r) { return r.product_id === "svc:" + w; })[0];
+      if (!stock) continue;
+      var since = new Date(ms(m.at) - 86400000).toISOString();
+      var rows = await get("pos_log?select=*" + at + "&kind=in.(svc,svcvoid)&created_at=gte." + encodeURIComponent(since) + "&order=created_at.desc&limit=1000");
+      var s = svcMake(), events = {};
+      function add(t, isVoid) {
+        var when = isVoid ? t.voidedAt : t.at;
+        if (ms(when) > ms(m.at)) events[(isVoid ? "v" : "t") + t.at] = (isVoid ? -1 : 1) * svcEffect(t)[w];
+      }
+      rows.forEach(function (r) { if (r.data && (r.kind === "svc" || r.kind === "svcvoid")) add(r.data, r.kind === "svcvoid"); });
+      s.tx.concat(s.voided || []).forEach(function (t) { add(t, false); });
+      (s.voided || []).forEach(function (t) { add(t, true); });
+      var want = Number(m.to) + Object.keys(events).reduce(function (sum, k) { return sum + events[k]; }, 0);
+      var pending = q.reduce(function (sum, it) { return mine(it) && it !== last && it.row.product_id === "svc:" + w ? sum + it.row.delta : sum; }, 0);
+      last.row.delta = r2(want - Number(stock.qty) - pending);
+    }
+    queue.set(q);
+  }
+
+  /* same list changed on two devices: keep both sets of changes */
+  var LB = "pos-sync-lbase";
+  function mergeItems(base, mine, theirs) {
+    function key(v) { return v && typeof v === "object" ? String(v.name !== undefined ? v.name : v.up) : String(v); }
+    function map(a) { var m = {}; (a || []).forEach(function (v) { m[key(v)] = v; }); return m; }
+    var b = map(base), m = map(mine), t = map(theirs), out = [];
+    (theirs || []).forEach(function (v) {
+      var k = key(v);
+      if (b[k] !== undefined && m[k] === undefined) return;
+      out.push(m[k] !== undefined && cj(m[k]) !== cj(b[k]) ? m[k] : v);
+    });
+    (mine || []).forEach(function (v) { var k = key(v); if (t[k] === undefined && (b[k] === undefined || cj(v) !== cj(b[k]))) out.push(v); });
+    return out;
+  }
+  /* the starting price list, the common starting point before any was synced */
+  function defPrices() {
+    var t = function () { return [{ up: 100, earn: 5 }, { up: 200, earn: 10 }, { up: 500, earn: 15 }]; };
+    return { same: true, load: t(), cashIn: t(), cashOut: t() };
+  }
+  /* price rows: a changed "up to" amount is still the same row */
+  function mergeTiers(base, mine, theirs) {
+    var b = (base || []).slice().sort(function (x, y) { return x.up - y.up; });
+    function side(list) {
+      var left = (list || []).slice(), at = {};
+      function take(i, fits) { for (var j = 0; j < left.length; j++) if (fits(left[j].up)) { at[i] = left.splice(j, 1)[0]; return; } }
+      b.forEach(function (r, i) { take(i, function (u) { return u === r.up; }); });
+      b.forEach(function (r, i) {
+        if (!at[i]) take(i, function (u) { return (!i || u > b[i - 1].up) && (i === b.length - 1 || u < b[i + 1].up); });
+      });
+      return { at: at, added: left };
+    }
+    var m = side(mine), t = side(theirs), out = {};
+    function put(r) { if (r) out[r.up] = r; }
+    t.added.forEach(put);
+    b.forEach(function (r, i) { put(cj(m.at[i]) !== cj(r) ? m.at[i] : t.at[i]); });
+    m.added.forEach(put);
+    return Object.keys(out).map(function (k) { return out[k]; }).sort(function (x, y) { return x.up - y.up; });
+  }
+  function mergePrices(base, mine, theirs) {
+    var b = base || defPrices(), out = mergeFields(b, mine, theirs);
+    ["load", "cashIn", "cashOut"].forEach(function (f) {
+      out[f] = mergeTiers(b[f], mine[f], theirs[f]);
+    });
+    return out;
+  }
+  /* every closed day, by date; ps-eod keeps the newest one */
+  function keepDay(x, lid, v) {
+    var k = "ps-eod-days-" + lid, days = obj(pj(x[k], {}));
+    if (cj(days[v.date]) === cj(v)) return false;
+    days[v.date] = v; x[k] = JSON.stringify(days);
+    return true;
+  }
+  function mergeEod(base, mine, theirs) {
+    var out = mergeFields(base || { cash0: "", g0: "", cashN: "", gN: "" }, mine, theirs);
+    var b = base || { cash0: "", g0: "" };
+    [["cash0", "cashN", "cash"], ["g0", "gN", "gcash"]].forEach(function (k) {
+      /* only the other device entered the opening amount: keep its expected total */
+      if (!out[k[1]] && mine[k[0]] === b[k[0]] && theirs[k[0]] !== b[k[0]] && theirs[k[2]] !== undefined) out[k[2]] = theirs[k[2]];
+    });
+    if (out.cashN !== "" && out.cashN !== undefined) out.cash = out.cashN;
+    if (out.gN !== "" && out.gN !== undefined) out.gcash = out.gN;
+    return out;
+  }
+  async function premergeLists(a) {
+    var lid = localStoreId(), keys = setupKeys(lid);
+    function waiting(it) { return it.t === "pos_settings" && (keys.indexOf(it.row.key) >= 0 || it.row.key === SVSET || it.row.key.indexOf("eod:") === 0); }
+    if (!queue.get().some(waiting)) return;
+    var rows = await fetchRows("pos_settings", a, null), q = queue.get(), x = window.__DB.x, base = obj(lsGet(LB)), ch = false;
+    q.forEach(function (it) {
+      if (!waiting(it)) return;
+      var k = it.row.key, srv = rows.filter(function (r) { return r.key === k; })[0];
+      if (!srv || !srv.value || typeof srv.value !== "object") return;
+      var now, out;
+      if (k === SVSET) {
+        var sv = svcMake();
+        now = cloneData(sv.prices);
+        out = mergePrices(base[k], now, srv.value);
+      } else if (k.indexOf("eod:") === 0) {
+        now = it.row.value;
+        out = mergeEod(base[k], now, srv.value);
+      } else {
+        if (!Array.isArray(srv.value)) return;
+        now = pj(setupRead(x, k), it.row.value);
+        out = mergeItems(base[k], now, srv.value);
+      }
+      it.row.value = out;
+      base[k] = srv.value;
+      if (cj(out) === cj(now)) return;
+      if (k === SVSET) Object.assign(svcMake().prices, out);
+      else if (k === HID) localStorage.setItem(HID, JSON.stringify(out));
+      else if (k.indexOf("eod:") === 0) {
+        var ek = "ps-eod-" + lid;
+        keepDay(x, lid, out);
+        if (obj(pj(x[ek], {})).date === out.date) x[ek] = JSON.stringify(out);
+      } else x[k] = JSON.stringify(out);
+      ch = true;
+    });
+    queue.set(q);
+    lsPut(LB, base);
+    if (ch) {
+      try { window.__DB.__syncSave(); } catch (e) {}
+      lastSig = null; refreshWant = true; rtries = 0;
+      tryRefresh();
+    }
+  }
+
+  /* transactions and voids made on the other device */
+  function svcMerge(rows) {
+    var list = rows.filter(function (r) { return (r.kind === "svc" || r.kind === "svcvoid") && r.data && r.data.at; });
+    if (!list.length) return false;
+    var s = svcMake(), seen = lsGet(SVK), ch = false;
+    var voided = s.voided || (s.voided = []);
+    function find(a, at) { for (var i = 0; i < a.length; i++) if (a[i].at === at) return i; return -1; }
+    function numbered(d) {
+      var t = Object.assign({}, d), used = s.tx.concat(voided);
+      var max = used.reduce(function (m, z) { return Math.max(m, z.n || 0); }, s.seq || 0);
+      if (!t.d && used.some(function (z) { return !z.d && z.n === t.n; })) t.n = max + 1;
+      s.seq = Math.max(max, t.n || 0);
+      return t;
+    }
+    list.sort(function (a, b) { return (a.kind === "svc" ? 0 : 1) - (b.kind === "svc" ? 0 : 1); });
+    list.forEach(function (r) {
+      var at = r.data.at;
+      if (r.kind === "svc") {
+        if (find(s.tx, at) < 0 && find(voided, at) < 0) { s.tx.push(numbered(r.data)); ch = true; }
+        if (seen) seen.t[at] = 1;
+      } else {
+        if (find(voided, at) < 0) {
+          var i = find(s.tx, at), t = i >= 0 ? s.tx.splice(i, 1)[0] : numbered(r.data);
+          t.voidedAt = r.data.voidedAt;
+          voided.push(t); ch = true;
+        }
+        if (seen) { seen.t[at] = 1; seen.v[at] = 1; }
+      }
+    });
+    if (ch) s.tx.sort(byAt);
+    if (seen) lsPut(SVK, seen);
+    return ch;
+  }
+
   function stockDiff(put) {
     var last = obj(lsGet(STK)), ch = saleDiff(put, last);
     if (removalDiff(put, last)) ch = true;
+    if (svcDiff(put, last)) ch = true;
     (window.__DB.products || []).forEach(function (p) {
       if (!p || !p.id) return;
       slots(p).forEach(function (z) {
@@ -417,6 +680,13 @@
       var n = Math.max(0, r2(srv[k] + (pend[k] || 0)));
       last[k] = n;
       if (c.utang !== n) { c.utang = n; ch = true; }
+    });
+    WALLETS.forEach(function (w) {
+      var k = "svc:" + w + "|";
+      if (srv[k] === undefined) return;
+      var n = r2(srv[k] + (pend[k] || 0)), s = svcMake();
+      last[k] = n;
+      if (s[w] !== n) { s[w] = n; ch = true; }
     });
     /* both devices collected the same utang: bring a balance below zero back to zero, once */
     rows.forEach(function (r) {
@@ -544,6 +814,30 @@
     logs("ps-collect-log", "cl", "collect", function (v) { return v.cid + ":" + v.at + ":" + v.amt + ":" + (v.feeAmt || 0); });
     logs("ps-utang-removals", "rm", "removal", function (v) { return v.cid + ":" + v.at + ":" + v.amt; });
     logs("ps-return-reversals-" + lid, "rv", "reversal", function (v) { return v.sale_id + ":" + v.return_id + ":" + v.at; });
+    var sv = meta.get().sv && svcGet();
+    if (sv) {
+      sv.tx.concat(sv.voided || []).forEach(function (t) {
+        var d = Object.assign({}, t);
+        delete d.voidedAt;
+        add("pos_log", "svc:" + t.at, { id: "svc:" + t.at, kind: "svc", data: d });
+      });
+      (sv.voided || []).forEach(function (t) {
+        add("pos_log", "svcv:" + t.at, { id: "svcv:" + t.at, kind: "svcvoid", data: t });
+      });
+      if (sv.prices && (svcReal(sv) || cj(sv.prices) !== cj(defPrices()))) add("pos_settings", SVSET, { key: SVSET, value: sv.prices });
+    }
+    if (meta.get().v2) {
+      logs("ps-expenses-" + lid, "ex", "expense", function (v) { return String(v.id); });
+      logs("ps-svc-balance-log-" + lid, "sb", "svcbal", function (v) { return v.wallet + ":" + v.at; });
+      var eod = pj(x["ps-eod-" + lid], null);
+      var days = obj(pj(x["ps-eod-days-" + lid], {}));
+      if (eod && eod.date) days[eod.date] = eod;
+      Object.keys(days).forEach(function (d) { add("pos_settings", "eod:" + d, { key: "eod:" + d, value: days[d] }); });
+    }
+    if (meta.get().v3) setupKeys(lid).forEach(function (k) {
+      var v = pj(setupRead(x, k), null);
+      if (Array.isArray(v)) add("pos_settings", k, { key: k, value: v });
+    });
     SETKEYS.forEach(function (k) {
       if (x[k] === undefined) return;
       var v = pj(x[k], x[k]);
@@ -552,6 +846,11 @@
     });
     return out;
   }
+
+  /* categories and favorites (hidden categories are kept outside the app data) */
+  var HID = "ps-cat-hidden";
+  function setupKeys(lid) { return ["ps-categories", "ps-cat-extra", HID, "ps-favs-" + lid]; }
+  function setupRead(x, k) { return k === HID ? localStorage.getItem(k) : x[k]; }
 
   /* row that marks a removed record (soft delete) */
   function tomb(t, id) {
@@ -687,6 +986,11 @@
           var r = await send(ORDER[i], parts[j], a.sid);
           if (r.ok) {
             ackAndClearPatches(parts[j]);
+            if (ORDER[i] === "pos_settings") {
+              var lb = obj(lsGet(LB));
+              parts[j].forEach(function (it) { if (it.row.value && typeof it.row.value === "object") lb[it.row.key] = it.row.value; });
+              lsPut(LB, lb);
+            }
             if (ORDER[i] === "pos_products" || ORDER[i] === "pos_sale_state") {
               var pb = obj(lsGet(PB));
               parts[j].forEach(function (it) { if (!it.row.deleted) pb[it.k] = it.row.data; });
@@ -746,9 +1050,35 @@
     var m = meta.get();
     if (m.pulled && window.__DB) diff();
     leaving = true;
-    [HK, "pos-sync-stk", "pos-sync-srv", "pos-sync-ret", "pos-sync-pbase", "pos-sync-ppatch", "pos-sync-rm"].forEach(function (x) { localStorage.removeItem(x); });
-    delete m.pulled; delete m.c; delete m.p9;
+    [HK, "pos-sync-stk", "pos-sync-srv", "pos-sync-ret", "pos-sync-pbase", "pos-sync-ppatch", "pos-sync-rm", "pos-sync-svc", "pos-sync-lbase", OV].forEach(function (x) { localStorage.removeItem(x); });
+    m.over = 1;
+    delete m.pulled; delete m.c; delete m.p9; delete m.sv; delete m.v2; delete m.v3;
     meta.set(m);
+  }
+
+  /* sales made after a reset or restore, before the first download: remember the
+     starting numbers, so those changes are sent instead of being overwritten */
+  var OV = "pos-sync-over";
+  function keepStart() {
+    var D = window.__DB, m = meta.get();
+    if (!D || !m.over || m.pulled || lsGet(OV)) return;
+    var stk = {}, svk = { t: {}, v: {}, a: {} }, s = svcGet();
+    (D.products || []).forEach(function (p) { slots(p).forEach(function (z) { stk[z.k] = r2(z.o.stock); }); });
+    (D.customers || []).forEach(function (c) { stk["utang:" + c.id + "|"] = r2(c.utang); });
+    WALLETS.forEach(function (w) { stk["svc:" + w + "|"] = s ? r2(s[w]) : w === "load" ? 1000 : 500; });
+    if (s) s.tx.concat(s.voided || []).forEach(function (t) { svk.t[t.at] = 1; });
+    if (s) (s.voided || []).forEach(function (t) { svk.v[t.at] = 1; });
+    balLog().forEach(function (v) { svk.a[v.wallet + ":" + v.at] = 1; });
+    lsPut(OV, { stk: stk, svk: svk });
+  }
+  function countOffline() {
+    var o = lsGet(OV);
+    if (!o) return;
+    var q = queue.get();
+    lsPut(STK, o.stk); lsPut(SVK, o.svk);
+    stockDiff(function (it) { q.push(it); });
+    queue.set(q);
+    localStorage.removeItem(OV);
   }
 
   /* run an upload cycle after every DB.save, without changing DB.save itself */
@@ -784,7 +1114,7 @@
     var hi = setInterval(function () { if (hook()) clearInterval(hi); }, 500);
   }
   /* voids, returns and exchanges are written to storage without DB.save: notice them too */
-  var XKEYS = /^ps-(returns|return-events|return-reversals|voids|exchanges|utang-|collect-log)/;
+  var XKEYS = /^ps-(returns|return-events|return-reversals|voids|exchanges|utang-|collect-log|expenses-|eod-|svc-balance-log-|categories|cat-|favs-)/;
   try {
     var SPr = Storage.prototype, si0 = SPr.setItem, ri0 = SPr.removeItem;
     SPr.setItem = function (k) {
@@ -825,7 +1155,9 @@
     return {
       collect: { key: "ps-collect-log", pre: "cl", mk: function (v) { return v.cid + ":" + v.at + ":" + v.amt + ":" + (v.feeAmt || 0); } },
       removal: { key: "ps-utang-removals", pre: "rm", mk: function (v) { return v.cid + ":" + v.at + ":" + v.amt; } },
-      reversal: { key: "ps-return-reversals-" + lid, pre: "rv", mk: function (v) { return v.sale_id + ":" + v.return_id + ":" + v.at; } }
+      reversal: { key: "ps-return-reversals-" + lid, pre: "rv", mk: function (v) { return v.sale_id + ":" + v.return_id + ":" + v.at; } },
+      expense: { key: "ps-expenses-" + lid, pre: "ex", mk: function (v) { return String(v.id); } },
+      svcbal: { key: "ps-svc-balance-log-" + lid, pre: "sb", mk: function (v) { return v.wallet + ":" + v.at; } }
     };
   }
   function byAt(a, b) { var x = String(a && a.at), y = String(b && b.at); return x < y ? -1 : x > y ? 1 : 0; }
@@ -987,14 +1319,59 @@
         if (seen[r.id]) return;
         seen[r.id] = 1;
         arrs[r.kind].a.push(r.data); arrs[r.kind].ch = true;
+        /* the other device's correction is not ours to send again */
+        var sk = r.kind === "svcbal" && lsGet(SVK);
+        if (sk) { sk.a = obj(sk.a); sk.a[r.data.wallet + ":" + r.data.at] = 1; lsPut(SVK, sk); }
       });
       Object.keys(arrs).forEach(function (kind) {
         if (!arrs[kind].ch) return;
-        arrs[kind].a.sort(byAt);
+        /* expenses are listed newest first */
+        arrs[kind].a.sort(kind === "expense" ? function (a, b) { return Number(b.id) - Number(a.id); } : byAt);
         x[defs[kind].key] = JSON.stringify(arrs[kind].a);
         xch = true;
       });
     }
+
+    if (svcMerge(gl)) any = true;
+    gl.forEach(function (r) { if (r.kind === "svc" || r.kind === "svcvoid") touched["pos_log|" + r.id] = 1; });
+    (got.pos_settings || []).forEach(function (r) {
+      if (r.key !== SVSET || !r.value) return;
+      var k = "pos_settings|" + r.key;
+      if (pend[k]) return;
+      touched[k] = 1;
+      var pb = obj(lsGet(LB)); pb[r.key] = r.value; lsPut(LB, pb);
+      var s = svcMake();
+      if (cj(s.prices) === cj(r.value)) return;
+      Object.assign(s.prices, r.value);
+      any = true;
+    });
+
+    /* End of Day counts: keep the newest date */
+    (got.pos_settings || []).forEach(function (r) {
+      var v = r.value;
+      if (String(r.key).indexOf("eod:") !== 0 || !v || !v.date) return;
+      var k = "pos_settings|" + r.key;
+      if (pend[k]) return;
+      touched[k] = 1;
+      var eb = obj(lsGet(LB)); eb[r.key] = v; lsPut(LB, eb);
+      xch = keepDay(x, lid, v) || xch;
+      var key = "ps-eod-" + lid, cur = obj(pj(x[key], {}));
+      if ((cur.date && v.date < cur.date) || cj(cur) === cj(v)) return;
+      x[key] = JSON.stringify(v);
+      xch = true;
+    });
+
+    (got.pos_settings || []).forEach(function (r) {
+      if (setupKeys(lid).indexOf(r.key) < 0 || !Array.isArray(r.value)) return;
+      var k = "pos_settings|" + r.key;
+      if (pend[k]) return;
+      touched[k] = 1;
+      var lb = obj(lsGet(LB)); lb[r.key] = r.value; lsPut(LB, lb);
+      if (cj(pj(setupRead(x, r.key), null)) === cj(r.value)) return;
+      if (r.key === HID) localStorage.setItem(HID, JSON.stringify(r.value));
+      else x[r.key] = JSON.stringify(r.value);
+      xch = true;
+    });
 
     /* small settings */
     (got.pos_settings || []).forEach(function (r) {
@@ -1040,6 +1417,21 @@
     refreshWant = false; rtries = 0;
   }
 
+  /* two devices spent the same Load or GCash while offline: say so once per amount */
+  function svcWarn() {
+    var s = svcGet();
+    if (!s) return;
+    var low = WALLETS.filter(function (w) { return s[w] < 0; });
+    var key = low.map(function (w) { return w + ":" + s[w]; }).join(",");
+    if (key === (localStorage.getItem("pos-sync-neg") || "")) return;
+    var show = window.__say || window.__toast;
+    if (low.length && (typeof show !== "function" || editing())) return;
+    localStorage.setItem("pos-sync-neg", key);
+    if (!low.length) return;
+    show(low.map(function (w) { return (w === "load" ? "Load" : "GCash") + " balance is below zero (\u2212\u20B1" + Math.abs(s[w]) + ")"; }).join(". ") +
+      ". This can happen when two devices use it while offline. Check the real balance and correct it.");
+  }
+
   /* download rows changed since the last pull (server time), then merge */
   async function pull(a) {
     if (pulling || !a || !navigator.onLine) return;
@@ -1047,6 +1439,10 @@
     try {
       var m0 = meta.get(), cur = obj(m0.c), got = {}, ncur = {}, i;
       setStatus("syncing", "Checking for updates");
+      if (!m0.v2) { delete cur.pos_log; delete cur.pos_settings; }
+      if (!m0.v3) delete cur.pos_settings;
+      /* first run with Load and Cash sync: read these again from the start */
+      if (!m0.sv) { delete cur.pos_log; delete cur.pos_stock; delete cur.pos_settings; }
       for (i = 0; i < ORDER.length; i++) {
         var t = ORDER[i] === "pos_stock_moves" ? "pos_stock" : ORDER[i], from = null;
         if (cur[t]) { var ms = Date.parse(cur[t]); if (!isNaN(ms)) from = new Date(ms - OVERLAP).toISOString(); }
@@ -1064,8 +1460,16 @@
       if (m0.pulled) diffIfChanged();
       var m1 = meta.get(), first = !!(got.pos_products && got.pos_stock && !m1.p9);
       if (first) { m1.p9 = 1; meta.set(m1); }
+      var firstSvc = !m1.sv;
+      if (firstSvc) { m1.sv = 1; meta.set(m1); }
+      var firstV2 = !m1.v2;
+      if (firstV2) { m1.v2 = 1; meta.set(m1); }
+      var firstV3 = !m1.v3;
+      if (firstV3) { m1.v3 = 1; meta.set(m1); }
       var dropped = !m0.pulled && dropSamples();
+      countOffline();
       var D = window.__DB, changed = applyRows(got) || dropped, m = meta.get();
+      delete m.over;
       m.c = obj(m.c);
       Object.keys(ncur).forEach(function (t) { m.c[t] = ncur[t]; });
       m.pulled = 1;
@@ -1078,7 +1482,8 @@
         tryRefresh();
       }
       report();
-      if (first) { lastSig = null; schedule(); }
+      svcWarn();
+      if (first || firstSvc || firstV2 || firstV3) { lastSig = null; schedule(); }
     } catch (e) {
       report(e);
     } finally {
@@ -1117,6 +1522,7 @@
     upload: tick, diff: diff, download: pull, startOver: startOver
   };
 
+  keepStart();
   setTimeout(run, 2500);
   window.addEventListener("online", run);
   document.addEventListener("visibilitychange", function () { if (!document.hidden) run(); else schedule(0); });
